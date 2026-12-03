@@ -50,13 +50,23 @@ class TestPredictFlow(unittest.TestCase):
         result = predict_flow(BENIGN_EVENT)
         self.assertEqual(
             set(result.keys()),
-            {"event_id", "device_id", "predicted_label", "malicious_probability"},
+            {"event_id", "device_id", "scenario_id",
+             "predicted_label", "malicious_probability"},
         )
 
     def test_ids_are_passed_through(self):
         result = predict_flow(BENIGN_EVENT)
         self.assertEqual(result["event_id"], "evt-test-benign")
         self.assertEqual(result["device_id"], "device01")
+        self.assertEqual(result["scenario_id"], "CTU-Honeypot-Capture-4-1")
+
+    def test_scenario_id_does_not_change_prediction(self):
+        event = copy.deepcopy(BENIGN_EVENT)
+        event["scenario_id"] = "CTU-IoT-Malware-Capture-34-1"
+        self.assertEqual(
+            predict_flow(event)["malicious_probability"],
+            predict_flow(BENIGN_EVENT)["malicious_probability"],
+        )
 
     def test_probability_is_between_0_and_1(self):
         for event in [BENIGN_EVENT, MALICIOUS_EVENT]:
