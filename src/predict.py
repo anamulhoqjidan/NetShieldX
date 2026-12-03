@@ -15,6 +15,7 @@ Output:
     {
         "event_id": "evt-000001",
         "device_id": "device01",
+        "scenario_id": "...",          (metadata only, passed through)
         "predicted_label": "benign" or "malicious",
         "malicious_probability": 0.03
     }
@@ -75,6 +76,9 @@ def predict_flow(event):
     return {
         "event_id": event.get("event_id"),
         "device_id": event.get("device_id"),
+        # scenario_id is passed through as metadata for the agent's
+        # incident registry. It is NOT used as a model feature.
+        "scenario_id": event.get("scenario_id"),
         "predicted_label": label,
         "malicious_probability": round(probability, 4),
     }
