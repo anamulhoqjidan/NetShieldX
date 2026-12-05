@@ -30,6 +30,7 @@ class TestResponseTools(unittest.TestCase):
     def test_monitor(self):
         result = monitor(self.event)
         self.assertEqual(result["action"], "monitor")
+        self.assertEqual(result["event_id"], self.event["event_id"])
 
     def test_log_uncertain(self):
         result = log_uncertain(
@@ -38,6 +39,7 @@ class TestResponseTools(unittest.TestCase):
             0.45
         )
         self.assertEqual(result["action"], "log_uncertain")
+        self.assertEqual(result["malicious_probability"], 0.45)
 
     def test_create_incident(self):
         incident = create_incident(
@@ -47,6 +49,7 @@ class TestResponseTools(unittest.TestCase):
         )
         self.assertEqual(incident["status"], "open")
         self.assertTrue(incident["incident_id"].startswith("INC-"))
+        self.assertEqual(incident["scenario_id"], self.event["scenario_id"])
 
     def test_send_alert(self):
         incident = create_incident(
@@ -56,6 +59,7 @@ class TestResponseTools(unittest.TestCase):
         )
         alert = send_alert(incident, "Test alert")
         self.assertEqual(alert["action"], "send_alert")
+        self.assertEqual(alert["incident_id"], incident["incident_id"])
 
     def test_approval_required(self):
         incident = create_incident(
@@ -68,6 +72,7 @@ class TestResponseTools(unittest.TestCase):
             "Testing approval"
         )
         self.assertEqual(request["status"], "pending_approval")
+        self.assertEqual(request["incident_id"], incident["incident_id"])
 
     def test_update_incident(self):
         incident = create_incident(
@@ -84,6 +89,8 @@ class TestResponseTools(unittest.TestCase):
         )
 
         self.assertEqual(len(updated["evidence"]), 1)
+        self.assertEqual(updated["evidence"][0]["event_id"], self.event["event_id"])
+        self.assertEqual(updated["malicious_probability"], self.prediction["malicious_probability"])
 
 
 if __name__ == "__main__":

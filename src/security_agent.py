@@ -1,217 +1,128 @@
-
-"""
-IoT Sentinel - Week 2
-Security Agent: decision-making engine.
-
-Receives ML predictions and chooses simulated security responses.
-Uses an in-memory registry to suppress duplicate open incidents.
-
-No real firewall or device-isolation actions are performed.
-"""
+"""Week 2 security policy for simulated IoT traffic response."""
 
 from src.response_tools import (
-    monitor,
-    log_uncertain,
     create_incident,
-    send_alert,
+    log_uncertain,
+    monitor,
     request_isolation_approval,
-    update_existing_incident
+    send_alert,
+    update_existing_incident,
 )
 
-
-# Agent policy thresholds
 MEDIUM_RISK_THRESHOLD = 0.25
 HIGH_RISK_THRESHOLD = 0.70
+CRITICAL_RISK_THRESHOLD = 0.95
 
-# Temporary incident registry.
-# Key: (device_id, scenario_id)
-# Value: incident dictionary
+# Open incidents are keyed by the metadata pair required by the policy.
 OPEN_INCIDENTS = {}
 
 
+def clear_incident_registry():
+    """Reset in-memory incidents so calls and tests start independently."""
+    OPEN_INCIDENTS.clear()
+
+
 def find_open_incident(device_id, scenario_id):
-    """Find an open incident for the same device and scenario."""
-
-    key = (device_id, scenario_id)
-    incident = OPEN_INCIDENTS.get(key)
-
+    """Return an open incident for this device and scenario, if present."""
+    incident = OPEN_INCIDENTS.get((device_id, scenario_id))
     if incident is not None and incident.get("status") == "open":
         return incident
-
-    # Remove stale or closed incidents from the registry.
-    OPEN_INCIDENTS.pop(key, None)
+    OPEN_INCIDENTS.pop((device_id, scenario_id), None)
     return None
 
 
 def register_incident(incident):
-    """Store an incident in the in-memory registry."""
-
-    key = (
-        incident.get("device_id"),
-        incident.get("scenario_id")
-    )
-
-    OPEN_INCIDENTS[key] = incident
+    """Register an incident with valid grouping metadata."""
+    key = (incident.get("device_id"), incident.get("scenario_id"))
+    if all(isinstance(value, str) and value.strip() for value in key):
+        OPEN_INCIDENTS[key] = incident
 
 
-def decide_action(prediction, recent_events=None,
-                  open_incident=None, valid_event=True):
+def _rejected(event, reason, probability=None):
+    response = log_uncertain(event, reason=reason, probability=probability)
+    return {"decision": "reject", "risk_level": "unknown", "response": response}
+
+
+def decide_action(prediction, recent_events=None, open_incident=None, valid_event=True):
+    """Apply the risk policy to an ML prediction and return simulated actions.
+
+    The prediction label is retained as metadata; the malicious probability
+    determines the risk level. No real device isolation is ever performed.
     """
-    Decide what security action should be taken.
-
-    Parameters:
-        prediction (dict): Output from predict_flow().
-        recent_events (list): Recent prediction records.
-        open_incident (dict or None): Optional existing incident.
-        valid_event (bool): Whether the original event is valid.
-
-    Returns:
-        dict: Decision and response information.
-    """
-
-    if recent_events is None:
-        recent_events = []
-
-    # Preserve metadata passed through by the prediction interface.
-    event = {
-        "event_id": prediction.get("event_id"),
-        "device_id": prediction.get("device_id"),
-        "scenario_id": prediction.get("scenario_id")
-    }
-
-    device_id = event["device_id"]
-    scenario_id = event["scenario_id"]
-
+    prediction = prediction if isinstance(prediction, dict) else {}
+    event = {key: prediction.get(key) for key in ("event_id", "device_id", "scenario_id")}
+    device_id, scenario_id = event["device_id"], event["scenario_id"]
     probability = prediction.get("malicious_probability")
     label = prediction.get("predicted_label")
 
-    # 1. Validate the event and prediction.
-    if (
-        not valid_event
-        or not device_id
-        or not event["event_id"]
-    ):
-        result = log_uncertain(
-            event,
-            reason="Event failed validation"
-        )
-        return {
-            "decision": "reject",
-            "risk_level": "unknown",
-            "response": result
-        }
+    if (not valid_event or not isinstance(event["event_id"], str) or not event["event_id"].strip()
+            or not isinstance(device_id, str) or not device_id.strip()
+            or not isinstance(scenario_id, str) or not scenario_id.strip()):
+        return _rejected(event, "Event requires valid event, device, and scenario IDs", probability)
+    if (isinstance(probability, bool) or not isinstance(probability, (int, float))
+            or not 0 <= probability <= 1 or label not in ("benign", "malicious")):
+        return _rejected(event, "Invalid prediction data", probability)
 
-    if (
-        not isinstance(probability, (int, float))
-        or isinstance(probability, bool)
-        or not 0 <= probability <= 1
-        or label not in ("benign", "malicious")
-    ):
-        result = log_uncertain(
-            event,
-            reason="Invalid prediction data",
-            probability=probability
-        )
-        return {
-            "decision": "reject",
-            "risk_level": "unknown",
-            "response": result
-        }
-
-    # 2. Low risk: monitor.
     if probability < MEDIUM_RISK_THRESHOLD:
-        result = monitor(event)
+        return {"decision": "monitor", "risk_level": "low", "response": monitor(event)}
 
-        return {
-            "decision": "monitor",
-            "risk_level": "low",
-            "response": result
-        }
-
-    # 3. Find an existing incident for this device/scenario.
     incident = find_open_incident(device_id, scenario_id)
-
-    # Support an existing incident supplied by an external caller.
-    if incident is None and open_incident is not None:
-        if (
-            open_incident.get("status") == "open"
-            and open_incident.get("device_id") == device_id
-            and open_incident.get("scenario_id") == scenario_id
-        ):
+    if incident is None and isinstance(open_incident, dict):
+        if (open_incident.get("status") == "open"
+                and open_incident.get("device_id") == device_id
+                and open_incident.get("scenario_id") == scenario_id):
             incident = open_incident
+            incident.setdefault("high_risk_event_count", 0)
+            incident.setdefault("isolation_approval_request", None)
             register_incident(incident)
 
-    # 4. Medium risk: log or update an existing incident.
     if probability < HIGH_RISK_THRESHOLD:
-
-        if incident is not None:
-            updated = update_existing_incident(
-                incident,
-                event,
-                prediction,
-                reason="Additional medium-risk activity detected"
-            )
-
-            return {
-                "decision": "update_incident",
-                "risk_level": "medium",
-                "incident": updated
-            }
-
-        result = log_uncertain(
-            event,
-            reason="Medium-risk activity detected",
-            probability=probability
+        if incident is None:
+            response = log_uncertain(event, "Medium-risk activity detected", probability)
+            return {"decision": "log_uncertain", "risk_level": "medium", "response": response}
+        updated = update_existing_incident(
+            incident, event, prediction, "Additional medium-risk activity detected"
         )
+        return {"decision": "update_incident", "risk_level": "medium", "incident": updated}
 
-        return {
-            "decision": "log_uncertain",
-            "risk_level": "medium",
-            "response": result
-        }
-
-    # 5. High risk: update or create an incident.
-    if incident is not None:
-        incident = update_existing_incident(
-            incident,
-            event,
-            prediction,
-            reason="Repeated high-risk activity detected"
-        )
-        decision = "update_incident"
-
-    else:
+    is_critical = probability >= CRITICAL_RISK_THRESHOLD
+    if incident is None:
         incident = create_incident(
-            event,
-            prediction,
-            reason="High malicious probability detected",
-            evidence=recent_events
+            event, prediction,
+            "Critical malicious probability detected" if is_critical else "High malicious probability detected",
+            evidence=recent_events,
         )
+        incident["high_risk_event_count"] = 1
+        incident["isolation_approval_request"] = None
+        incident["severity"] = "critical" if is_critical else "high"
         register_incident(incident)
         decision = "create_incident"
+    else:
+        incident = update_existing_incident(
+            incident, event, prediction,
+            "Critical activity detected" if is_critical else "Repeated high-risk activity detected",
+        )
+        incident["high_risk_event_count"] = incident.get("high_risk_event_count", 0) + 1
+        if is_critical:
+            incident["severity"] = "critical"
+        decision = "update_incident"
 
-    # 6. Generate alert and request approval.
     alert = send_alert(
         incident,
-        message=(
-            f"High-risk activity detected on device {device_id}"
-        )
+        message=f"{'Critical' if is_critical else 'High-risk'} activity detected on device {device_id}",
     )
-
-    approval = request_isolation_approval(
-        incident,
-        reason="High-risk activity requires administrator review"
-    )
+    approval = None
+    should_request = is_critical or incident["high_risk_event_count"] >= 2
+    if should_request and incident.get("isolation_approval_request") is None:
+        reason = ("Critical activity requires immediate administrator review" if is_critical
+                  else "Repeated high-risk activity requires administrator review")
+        approval = request_isolation_approval(incident, reason=reason)
+        incident["isolation_approval_request"] = approval
 
     return {
         "decision": decision,
-        "risk_level": "high",
+        "risk_level": "critical" if is_critical else "high",
         "incident": incident,
         "alert": alert,
-        "approval_request": approval
+        "approval_request": approval,
     }
-
-
-def clear_incident_registry():
-    """Clear temporary registry. Useful for independent tests."""
-    OPEN_INCIDENTS.clear()
