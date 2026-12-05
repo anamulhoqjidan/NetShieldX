@@ -6,6 +6,9 @@ Step 1: validate every incoming event BEFORE prediction.
 Step 2: predict valid events, log every event, measure speed.
         Can be tested WITHOUT MQTT:
             python -m src.inference_service --offline 500
+Step 3: receive events from the MQTT broker (Tanim's traffic replay).
+            python -m src.inference_service
+        Stop with Ctrl + C; a speed summary is printed.
 
 A message is REJECTED (logged, never crashes the service) when:
 - it is not valid JSON, or not a JSON object
@@ -28,6 +31,7 @@ and the model handles missing values the same way as in training.
 import argparse
 import json
 import math
+import os
 import time
 from pathlib import Path
 
@@ -35,6 +39,12 @@ from src.predict import load_model, predict_flow
 
 
 LOG_FILE = Path("results/inference_log.jsonl")
+
+# MQTT settings (same broker as traffic_replay.py)
+BROKER = "localhost"
+PORT = 1883
+# "+" matches any device: iot/device01/traffic, iot/device02/traffic, ...
+TOPIC = "iot/+/traffic"
 
 
 # The 10 model features, grouped by type
@@ -316,18 +326,86 @@ def run_offline(limit, quiet):
     print("Log file:", LOG_FILE)
 
 
+# ==========================================
+# STEP 3: MQTT SUBSCRIBER
+# ==========================================
+
+def run_mqtt(broker, port, topic, quiet):
+    # Imported here so the offline mode and the tests do not need paho-mqtt
+    import paho.mqtt.client as mqtt
+
+    load_model()            # load once, before the first event arrives
+    stats = ServiceStats()
+
+    def on_connect(client, userdata, flags, reason_code, properties):
+        if reason_code.is_failure:
+            print(f"MQTT connection failed: {reason_code}")
+            return
+        # Subscribing here means we subscribe again after a reconnect
+        client.subscribe(topic, qos=1)
+        print(f"Connected to {broker}:{port}, listening on '{topic}'")
+        print("Waiting for events... (Ctrl + C to stop)\n")
+
+    def on_message(client, userdata, message):
+        # Any error here is caught, so one bad event never stops the service
+        try:
+            record = process_message(message.payload)
+            record["topic"] = message.topic
+        except Exception as error:
+            record = {
+                "event_id": None, "device_id": None, "scenario_id": None,
+                "status": "rejected", "errors": [f"unexpected error: {error}"],
+                "warnings": [], "prediction": None, "latency_ms": None,
+                "topic": message.topic,
+            }
+        write_log(record)
+        stats.add(record)
+        if not quiet or record["status"] == "rejected":
+            print_record(record)
+
+    client = mqtt.Client(
+        callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+        # Unique name per running copy: the broker allows only one
+        # connection per client_id and would keep kicking out duplicates.
+        client_id=f"iot_sentinel_inference_{os.getpid()}",
+    )
+    client.on_connect = on_connect
+    client.on_message = on_message
+
+    try:
+        client.connect(broker, port, 60)
+    except OSError as error:
+        print(f"Could not connect to MQTT broker at {broker}:{port}: {error}")
+        print("Is Mosquitto running?  (PowerShell: Get-Service mosquitto)")
+        return
+
+    try:
+        client.loop_forever()
+    except KeyboardInterrupt:
+        print("\nStopping...")
+    finally:
+        client.disconnect()
+        print("\n========== SUMMARY ==========")
+        for key, value in stats.summary().items():
+            print(f"{key:<18} {value}")
+        print("Log file:", LOG_FILE)
+
+
 def main():
     parser = argparse.ArgumentParser(description="IoT Sentinel inference service")
     parser.add_argument("--offline", type=int, metavar="N",
                         help="test without MQTT using N events from the test split")
     parser.add_argument("--quiet", action="store_true",
                         help="only print rejected events and the summary")
+    parser.add_argument("--broker", default=BROKER)
+    parser.add_argument("--port", type=int, default=PORT)
+    parser.add_argument("--topic", default=TOPIC)
     args = parser.parse_args()
 
     if args.offline:
         run_offline(args.offline, args.quiet)
     else:
-        print("MQTT mode is added in the next step. For now use --offline N")
+        run_mqtt(args.broker, args.port, args.topic, args.quiet)
 
 
 if __name__ == "__main__":
