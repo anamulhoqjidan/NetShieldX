@@ -47,6 +47,11 @@ def load_model():
             )
         _model_bundle = joblib.load(MODEL_FILE)
 
+        # Events are predicted one at a time. Using one CPU thread is
+        # about 3x faster for a single row than starting many threads,
+        # and gives exactly the same probabilities.
+        _model_bundle["pipeline"].named_steps["model"].n_jobs = 1
+
     return _model_bundle
 
 

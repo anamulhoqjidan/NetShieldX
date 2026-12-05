@@ -2,7 +2,10 @@
 IoT Sentinel - Week 3
 Inference service.
 
-Step 1 (this version): validate every incoming event BEFORE prediction.
+Step 1: validate every incoming event BEFORE prediction.
+Step 2: predict valid events, log every event, measure speed.
+        Can be tested WITHOUT MQTT:
+            python -m src.inference_service --offline 500
 
 A message is REJECTED (logged, never crashes the service) when:
 - it is not valid JSON, or not a JSON object
@@ -22,8 +25,16 @@ A value of null / None is allowed: it means "missing" (Zeek's "-"),
 and the model handles missing values the same way as in training.
 """
 
+import argparse
 import json
 import math
+import time
+from pathlib import Path
+
+from src.predict import load_model, predict_flow
+
+
+LOG_FILE = Path("results/inference_log.jsonl")
 
 
 # The 10 model features, grouped by type
@@ -157,3 +168,167 @@ def validate_event(raw_message):
         "errors": errors,
         "warnings": warnings,
     }
+
+
+# ==========================================
+# STEP 2: PREDICTION, LOGGING AND SPEED
+# ==========================================
+
+def process_message(raw_message):
+    """
+    Validate one message, then predict it if it is valid.
+
+    Returns one record (also written to the log file):
+        event_id, device_id, scenario_id, status ("predicted" / "rejected"),
+        errors, warnings, prediction (or None), latency_ms
+    """
+    start = time.perf_counter()
+
+    check = validate_event(raw_message)
+    event = check["event"] or {}
+
+    record = {
+        "event_id": event.get("event_id"),
+        "device_id": event.get("device_id"),
+        "scenario_id": event.get("scenario_id"),
+        "status": "rejected",
+        "errors": check["errors"],
+        "warnings": check["warnings"],
+        "prediction": None,
+        "latency_ms": None,
+    }
+
+    if check["valid"]:
+        try:
+            record["prediction"] = predict_flow(event)
+            record["status"] = "predicted"
+        except Exception as error:          # never crash the service
+            record["errors"].append(f"prediction failed: {error}")
+
+    record["latency_ms"] = round((time.perf_counter() - start) * 1000, 2)
+    return record
+
+
+class ServiceStats:
+    """Counts events and measures throughput and latency."""
+
+    def __init__(self):
+        self.started = time.perf_counter()
+        self.predicted = 0
+        self.rejected = 0
+        self.with_warnings = 0
+        self.latencies = []
+
+    def add(self, record):
+        if record["status"] == "predicted":
+            self.predicted += 1
+            self.latencies.append(record["latency_ms"])
+        else:
+            self.rejected += 1
+        if record["warnings"]:
+            self.with_warnings += 1
+
+    def summary(self):
+        seconds = time.perf_counter() - self.started
+        total = self.predicted + self.rejected
+        lat = sorted(self.latencies)
+        return {
+            "events": total,
+            "predicted": self.predicted,
+            "rejected": self.rejected,
+            "with_warnings": self.with_warnings,
+            "seconds": round(seconds, 2),
+            "events_per_second": round(total / seconds, 1) if seconds else None,
+            "avg_latency_ms": round(sum(lat) / len(lat), 2) if lat else None,
+            "p95_latency_ms": lat[int(0.95 * (len(lat) - 1))] if lat else None,
+            "max_latency_ms": lat[-1] if lat else None,
+        }
+
+
+def write_log(record, log_file=LOG_FILE):
+    """Append one record as a JSON line (one event per line)."""
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(log_file, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record) + "\n")
+
+
+def print_record(record):
+    if record["status"] == "predicted":
+        p = record["prediction"]
+        line = (f"[PREDICTED] {record['event_id']} {record['device_id']} "
+                f"{p['predicted_label']:<9} p={p['malicious_probability']:.2f} "
+                f"({record['latency_ms']} ms)")
+        if record["warnings"]:
+            line += f"  warnings: {record['warnings']}"
+    else:
+        line = f"[REJECTED]  {record['event_id']}  reasons: {record['errors']}"
+    print(line)
+
+
+# ==========================================
+# OFFLINE TEST (no MQTT): read events from the test split
+# ==========================================
+
+def offline_events(limit):
+    """Build events from data/splits/test.csv in the same format as the replay."""
+    import pandas as pd
+
+    df = pd.read_csv("data/splits/test.csv").sample(frac=1, random_state=42).head(limit)
+
+    for number, (_, row) in enumerate(df.iterrows(), start=1):
+        features = {}
+        for name in FEATURES:
+            value = row[name]
+            if isinstance(value, float) and math.isnan(value):
+                value = None
+            elif hasattr(value, "item"):
+                value = value.item()
+            features[name] = value
+
+        yield json.dumps({
+            "event_id": f"offline-{number:06d}",
+            "device_id": "device01",
+            "scenario_id": row["scenario_id"],
+            "timestamp": time.time(),
+            "features": features,
+        }).encode("utf-8")
+
+    # Two broken messages, to show that rejection works
+    yield b'{"event_id": "offline-broken-json", '
+    yield json.dumps({"event_id": "offline-bad-bytes", "device_id": "device01",
+                      "features": {"orig_bytes": -5}}).encode("utf-8")
+
+
+def run_offline(limit, quiet):
+    load_model()            # load once before timing starts
+    stats = ServiceStats()
+
+    for message in offline_events(limit):
+        record = process_message(message)
+        write_log(record)
+        stats.add(record)
+        if not quiet or record["status"] == "rejected":
+            print_record(record)
+
+    print("\n========== SUMMARY ==========")
+    for key, value in stats.summary().items():
+        print(f"{key:<18} {value}")
+    print("Log file:", LOG_FILE)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="IoT Sentinel inference service")
+    parser.add_argument("--offline", type=int, metavar="N",
+                        help="test without MQTT using N events from the test split")
+    parser.add_argument("--quiet", action="store_true",
+                        help="only print rejected events and the summary")
+    args = parser.parse_args()
+
+    if args.offline:
+        run_offline(args.offline, args.quiet)
+    else:
+        print("MQTT mode is added in the next step. For now use --offline N")
+
+
+if __name__ == "__main__":
+    main()

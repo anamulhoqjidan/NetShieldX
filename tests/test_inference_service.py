@@ -1,6 +1,6 @@
 """
 IoT Sentinel - Week 3
-Tests for event validation in inference_service.py.
+Tests for event validation and prediction in inference_service.py.
 
 Run from the project folder:
     python -m unittest tests/test_inference_service.py -v
@@ -10,7 +10,7 @@ import copy
 import json
 import unittest
 
-from src.inference_service import validate_event
+from src.inference_service import ServiceStats, process_message, validate_event
 
 
 # A real benign row from the TEST captures, in the replay's message format
@@ -109,6 +109,30 @@ class TestRejectedEvents(unittest.TestCase):
 
     def test_category_not_text(self):
         self.assertRejected(changed(proto=6))
+
+
+class TestProcessMessage(unittest.TestCase):
+
+    def test_valid_message_is_predicted(self):
+        record = process_message(json.dumps(GOOD_EVENT).encode("utf-8"))
+        self.assertEqual(record["status"], "predicted")
+        self.assertEqual(record["prediction"]["event_id"], "evt-000001")
+        self.assertIn(record["prediction"]["predicted_label"], ["benign", "malicious"])
+        self.assertIsNotNone(record["latency_ms"])
+
+    def test_broken_message_is_rejected_without_crash(self):
+        record = process_message(b"not json at all")
+        self.assertEqual(record["status"], "rejected")
+        self.assertIsNone(record["prediction"])
+        self.assertGreater(len(record["errors"]), 0)
+
+    def test_stats_count_both_kinds(self):
+        stats = ServiceStats()
+        stats.add(process_message(GOOD_EVENT))
+        stats.add(process_message(b"{"))
+        summary = stats.summary()
+        self.assertEqual(summary["predicted"], 1)
+        self.assertEqual(summary["rejected"], 1)
 
 
 if __name__ == "__main__":
