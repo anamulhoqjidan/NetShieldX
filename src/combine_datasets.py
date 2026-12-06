@@ -2,7 +2,7 @@ from pathlib import Path
 import pandas as pd
 import numpy as np
 
-from preprocessing import load_iot23
+from src.preprocessing import load_iot23
 
 
 # ==========================================
