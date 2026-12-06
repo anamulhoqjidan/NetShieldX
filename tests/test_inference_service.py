@@ -9,6 +9,9 @@ Run from the project folder:
 import copy
 import json
 import unittest
+from unittest import mock
+
+import src.inference_service as service
 
 from src.inference_service import ServiceStats, process_message, validate_event
 
@@ -133,6 +136,55 @@ class TestProcessMessage(unittest.TestCase):
         summary = stats.summary()
         self.assertEqual(summary["predicted"], 1)
         self.assertEqual(summary["rejected"], 1)
+
+
+class TestAgentForwarding(unittest.TestCase):
+    """Uses a fake decide_action, so these tests do not need Tanim's module."""
+
+    def setUp(self):
+        service._recent.clear()
+        self.calls = []
+
+        def fake_decide_action(prediction, recent_events=None,
+                               open_incident=None, valid_event=True):
+            self.calls.append((prediction, list(recent_events), valid_event))
+            return {"decision": "monitor", "risk_level": "low"}
+
+        patcher = mock.patch.object(service, "decide_action", fake_decide_action)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_prediction_is_forwarded(self):
+        record = process_message(GOOD_EVENT)
+        service.forward_to_agent(record, quiet=True)
+        prediction, recent, valid = self.calls[0]
+        self.assertTrue(valid)
+        self.assertEqual(prediction["event_id"], "evt-000001")
+        self.assertEqual(record["agent"]["decision"], "monitor")
+
+    def test_rejected_event_is_forwarded_as_invalid(self):
+        bad = copy.deepcopy(GOOD_EVENT)
+        bad["features"]["orig_bytes"] = -1
+        record = process_message(bad)
+        service.forward_to_agent(record, quiet=True)
+        self.assertFalse(self.calls[0][2])
+
+    def test_recent_events_grow_per_device(self):
+        for _ in range(3):
+            service.forward_to_agent(process_message(GOOD_EVENT), quiet=True)
+        self.assertEqual(len(self.calls[2][1]), 2)   # two earlier predictions
+
+    def test_agent_error_does_not_crash(self):
+        with mock.patch.object(service, "decide_action", side_effect=RuntimeError("boom")):
+            record = process_message(GOOD_EVENT)
+            service.forward_to_agent(record, quiet=True)
+        self.assertEqual(record["agent"]["decision"], "agent_error")
+
+    def test_no_agent_module_means_no_forwarding(self):
+        with mock.patch.object(service, "decide_action", None):
+            record = process_message(GOOD_EVENT)
+            service.forward_to_agent(record)
+        self.assertNotIn("agent", record)
 
 
 if __name__ == "__main__":

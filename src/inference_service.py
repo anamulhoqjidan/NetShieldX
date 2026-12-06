@@ -9,6 +9,10 @@ Step 2: predict valid events, log every event, measure speed.
 Step 3: receive events from the MQTT broker (Tanim's traffic replay).
             python -m src.inference_service
         Stop with Ctrl + C; a speed summary is printed.
+Step 4: forward every prediction to the security agent
+        (decide_action in src/security_agent.py). If the agent module is
+        not in the project yet, predictions are still made and logged,
+        and forwarding is simply skipped. Turn it off with --no-agent.
 
 A message is REJECTED (logged, never crashes the service) when:
 - it is not valid JSON, or not a JSON object
@@ -29,13 +33,23 @@ and the model handles missing values the same way as in training.
 """
 
 import argparse
+import contextlib
+import io
 import json
 import math
 import os
 import time
+from collections import defaultdict, deque
 from pathlib import Path
 
 from src.predict import load_model, predict_flow
+
+# The security agent is Tanim's module. Until it is merged into this
+# branch, the service runs without it.
+try:
+    from src.security_agent import decide_action
+except ImportError:
+    decide_action = None
 
 
 LOG_FILE = Path("results/inference_log.jsonl")
@@ -219,6 +233,65 @@ def process_message(raw_message):
     return record
 
 
+# ==========================================
+# STEP 4: FORWARD TO THE SECURITY AGENT
+# ==========================================
+
+# Last few predictions per device, passed to the agent as recent_events
+RECENT_PER_DEVICE = 5
+_recent = defaultdict(lambda: deque(maxlen=RECENT_PER_DEVICE))
+
+
+def forward_to_agent(record, quiet=False):
+    """
+    Send one processed event to decide_action() and store a short summary
+    of the decision in the record. Rejected events are forwarded with
+    valid_event=False so the agent can log them too.
+    quiet=True hides the agent's own print lines.
+    """
+    if decide_action is None:
+        return
+
+    if record["status"] == "predicted":
+        prediction = record["prediction"]
+        valid = True
+    else:
+        prediction = {
+            "event_id": record["event_id"],
+            "device_id": record["device_id"],
+            "scenario_id": record["scenario_id"],
+            "predicted_label": None,
+            "malicious_probability": None,
+        }
+        valid = False
+
+    device = record["device_id"]
+    output = io.StringIO() if quiet else None
+    try:
+        with contextlib.redirect_stdout(output) if quiet else contextlib.nullcontext():
+            result = decide_action(
+                prediction,
+                recent_events=list(_recent[device]),
+                valid_event=valid,
+            )
+    except Exception as error:              # agent errors never stop the service
+        record["agent"] = {"decision": "agent_error", "error": str(error)}
+        return
+
+    summary = {
+        "decision": result.get("decision"),
+        "risk_level": result.get("risk_level"),
+    }
+    if result.get("incident"):
+        summary["incident_id"] = result["incident"].get("incident_id")
+    if result.get("approval_request"):
+        summary["approval_requested"] = True
+    record["agent"] = summary
+
+    if valid:
+        _recent[device].append(prediction)
+
+
 class ServiceStats:
     """Counts events and measures throughput and latency."""
 
@@ -270,6 +343,11 @@ def print_record(record):
                 f"({record['latency_ms']} ms)")
         if record["warnings"]:
             line += f"  warnings: {record['warnings']}"
+        if record.get("agent"):
+            a = record["agent"]
+            line += f"  -> agent: {a.get('decision')} ({a.get('risk_level')})"
+            if a.get("incident_id"):
+                line += f" {a['incident_id']}"
     else:
         line = f"[REJECTED]  {record['event_id']}  reasons: {record['errors']}"
     print(line)
@@ -309,12 +387,14 @@ def offline_events(limit):
                       "features": {"orig_bytes": -5}}).encode("utf-8")
 
 
-def run_offline(limit, quiet):
+def run_offline(limit, quiet, use_agent):
     load_model()            # load once before timing starts
     stats = ServiceStats()
 
     for message in offline_events(limit):
         record = process_message(message)
+        if use_agent:
+            forward_to_agent(record, quiet)
         write_log(record)
         stats.add(record)
         if not quiet or record["status"] == "rejected":
@@ -330,7 +410,7 @@ def run_offline(limit, quiet):
 # STEP 3: MQTT SUBSCRIBER
 # ==========================================
 
-def run_mqtt(broker, port, topic, quiet):
+def run_mqtt(broker, port, topic, quiet, use_agent):
     # Imported here so the offline mode and the tests do not need paho-mqtt
     import paho.mqtt.client as mqtt
 
@@ -344,6 +424,7 @@ def run_mqtt(broker, port, topic, quiet):
         # Subscribing here means we subscribe again after a reconnect
         client.subscribe(topic, qos=1)
         print(f"Connected to {broker}:{port}, listening on '{topic}'")
+        print(_agent_status(use_agent))
         print("Waiting for events... (Ctrl + C to stop)\n")
 
     def on_message(client, userdata, message):
@@ -351,6 +432,8 @@ def run_mqtt(broker, port, topic, quiet):
         try:
             record = process_message(message.payload)
             record["topic"] = message.topic
+            if use_agent:
+                forward_to_agent(record, quiet)
         except Exception as error:
             record = {
                 "event_id": None, "device_id": None, "scenario_id": None,
@@ -391,6 +474,14 @@ def run_mqtt(broker, port, topic, quiet):
         print("Log file:", LOG_FILE)
 
 
+def _agent_status(use_agent):
+    if not use_agent:
+        return "Security agent: off (--no-agent)"
+    if decide_action is None:
+        return "Security agent: not available yet (src/security_agent.py missing)"
+    return "Security agent: on (decide_action)"
+
+
 def main():
     parser = argparse.ArgumentParser(description="IoT Sentinel inference service")
     parser.add_argument("--offline", type=int, metavar="N",
@@ -400,12 +491,16 @@ def main():
     parser.add_argument("--broker", default=BROKER)
     parser.add_argument("--port", type=int, default=PORT)
     parser.add_argument("--topic", default=TOPIC)
+    parser.add_argument("--no-agent", action="store_true",
+                        help="only predict; do not forward to the security agent")
     args = parser.parse_args()
+    use_agent = not args.no_agent
 
     if args.offline:
-        run_offline(args.offline, args.quiet)
+        print(_agent_status(use_agent))
+        run_offline(args.offline, args.quiet, use_agent)
     else:
-        run_mqtt(args.broker, args.port, args.topic, args.quiet)
+        run_mqtt(args.broker, args.port, args.topic, args.quiet, use_agent)
 
 
 if __name__ == "__main__":
