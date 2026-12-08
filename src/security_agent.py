@@ -43,13 +43,28 @@ def _rejected(event, reason, probability=None):
     return {"decision": "reject", "risk_level": "unknown", "response": response}
 
 
-def decide_action(prediction, recent_events=None, open_incident=None, valid_event=True):
+def decide_action(prediction, recent_events=None, open_incident=None, valid_event=True, database=None):
     """Apply the risk policy to an ML prediction and return simulated actions.
 
     The prediction label is retained as metadata; the malicious probability
     determines the risk level. No real device isolation is ever performed.
     """
     prediction = prediction if isinstance(prediction, dict) else {}
+    if database is not None:
+        # Persistence is opt-in so existing policy tests and standalone callers
+        # remain independent of the project's default database.
+        from src import database as db
+        db_path = getattr(database, "db_path", database)
+        db.save_event(prediction, db_path)
+        if open_incident is None:
+            for stored in db.get_incidents(db_path):
+                if (stored["status"] == "open" and stored["device_id"] == prediction.get("device_id")
+                        and stored["scenario_id"] == prediction.get("scenario_id")):
+                    approvals = [request for request in db.get_approval_requests(db_path)
+                                 if request["incident_id"] == stored["incident_id"]]
+                    stored["isolation_approval_request"] = approvals[0] if approvals else None
+                    open_incident = stored
+                    break
     event = {key: prediction.get(key) for key in ("event_id", "device_id", "scenario_id")}
     device_id, scenario_id = event["device_id"], event["scenario_id"]
     probability = prediction.get("malicious_probability")
@@ -58,13 +73,16 @@ def decide_action(prediction, recent_events=None, open_incident=None, valid_even
     if (not valid_event or not isinstance(event["event_id"], str) or not event["event_id"].strip()
             or not isinstance(device_id, str) or not device_id.strip()
             or not isinstance(scenario_id, str) or not scenario_id.strip()):
-        return _rejected(event, "Event requires valid event, device, and scenario IDs", probability)
+        result = _rejected(event, "Event requires valid event, device, and scenario IDs", probability)
+        return _persist_result(prediction, result, database)
     if (isinstance(probability, bool) or not isinstance(probability, (int, float))
             or not 0 <= probability <= 1 or label not in ("benign", "malicious")):
-        return _rejected(event, "Invalid prediction data", probability)
+        result = _rejected(event, "Invalid prediction data", probability)
+        return _persist_result(prediction, result, database)
 
     if probability < MEDIUM_RISK_THRESHOLD:
-        return {"decision": "monitor", "risk_level": "low", "response": monitor(event)}
+        result = {"decision": "monitor", "risk_level": "low", "response": monitor(event)}
+        return _persist_result(prediction, result, database)
 
     incident = find_open_incident(device_id, scenario_id)
     if incident is None and isinstance(open_incident, dict):
@@ -79,11 +97,13 @@ def decide_action(prediction, recent_events=None, open_incident=None, valid_even
     if probability < HIGH_RISK_THRESHOLD:
         if incident is None:
             response = log_uncertain(event, "Medium-risk activity detected", probability)
-            return {"decision": "log_uncertain", "risk_level": "medium", "response": response}
+            result = {"decision": "log_uncertain", "risk_level": "medium", "response": response}
+            return _persist_result(prediction, result, database)
         updated = update_existing_incident(
             incident, event, prediction, "Additional medium-risk activity detected"
         )
-        return {"decision": "update_incident", "risk_level": "medium", "incident": updated}
+        result = {"decision": "update_incident", "risk_level": "medium", "incident": updated}
+        return _persist_result(prediction, result, database)
 
     is_critical = probability >= CRITICAL_RISK_THRESHOLD
     if incident is None:
@@ -119,10 +139,25 @@ def decide_action(prediction, recent_events=None, open_incident=None, valid_even
         approval = request_isolation_approval(incident, reason=reason)
         incident["isolation_approval_request"] = approval
 
-    return {
+    result = {
         "decision": decision,
         "risk_level": "critical" if is_critical else "high",
         "incident": incident,
         "alert": alert,
         "approval_request": approval,
     }
+    return _persist_result(prediction, result, database)
+
+
+def _persist_result(prediction, result, database):
+    if database is not None:
+        from src import database as db
+        db_path = getattr(database, "db_path", database)
+        db.save_decision(prediction, result, db_path)
+        incident = result.get("incident")
+        if incident is not None:
+            db.save_incident(incident, db_path)
+        approval = result.get("approval_request")
+        if approval is not None:
+            db.save_approval_request(approval, db_path)
+    return result
