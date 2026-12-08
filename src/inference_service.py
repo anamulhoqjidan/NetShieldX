@@ -13,6 +13,10 @@ Step 4: forward every prediction to the security agent
         (decide_action in src/security_agent.py). If the agent module is
         not in the project yet, predictions are still made and logged,
         and forwarding is simply skipped. Turn it off with --no-agent.
+Step 5: the agent saves every event, decision, incident and approval
+        request to SQLite (src/database.py), which the Streamlit dashboard
+        reads. Default file: data/netshieldx.db. Use --db PATH for another
+        file, or --no-db to keep decisions in memory only.
 
 A message is REJECTED (logged, never crashes the service) when:
 - it is not valid JSON, or not a JSON object
@@ -50,6 +54,12 @@ try:
     from src.security_agent import decide_action
 except ImportError:
     decide_action = None
+
+# SQLite storage is Tanim's module (Week 3).
+try:
+    from src import database as agent_database
+except ImportError:
+    agent_database = None
 
 
 LOG_FILE = Path("results/inference_log.jsonl")
@@ -215,6 +225,7 @@ def process_message(raw_message):
         "event_id": event.get("event_id"),
         "device_id": event.get("device_id"),
         "scenario_id": event.get("scenario_id"),
+        "timestamp": event.get("timestamp"),
         "status": "rejected",
         "errors": check["errors"],
         "warnings": check["warnings"],
@@ -242,18 +253,19 @@ RECENT_PER_DEVICE = 5
 _recent = defaultdict(lambda: deque(maxlen=RECENT_PER_DEVICE))
 
 
-def forward_to_agent(record, quiet=False):
+def forward_to_agent(record, quiet=False, db_path=None):
     """
     Send one processed event to decide_action() and store a short summary
     of the decision in the record. Rejected events are forwarded with
     valid_event=False so the agent can log them too.
     quiet=True hides the agent's own print lines.
+    db_path: SQLite file where the agent stores the decision (None = memory only).
     """
     if decide_action is None:
         return
 
     if record["status"] == "predicted":
-        prediction = record["prediction"]
+        prediction = dict(record["prediction"])
         valid = True
     else:
         prediction = {
@@ -265,15 +277,19 @@ def forward_to_agent(record, quiet=False):
         }
         valid = False
 
+    # The original event time is stored with the event in SQLite
+    prediction["timestamp"] = record.get("timestamp")
+
+    agent_options = {"recent_events": list(_recent[record["device_id"]]),
+                     "valid_event": valid}
+    if db_path is not None:
+        agent_options["database"] = str(db_path)
+
     device = record["device_id"]
     output = io.StringIO() if quiet else None
     try:
         with contextlib.redirect_stdout(output) if quiet else contextlib.nullcontext():
-            result = decide_action(
-                prediction,
-                recent_events=list(_recent[device]),
-                valid_event=valid,
-            )
+            result = decide_action(prediction, **agent_options)
     except Exception as error:              # agent errors never stop the service
         record["agent"] = {"decision": "agent_error", "error": str(error)}
         return
@@ -289,7 +305,7 @@ def forward_to_agent(record, quiet=False):
     record["agent"] = summary
 
     if valid:
-        _recent[device].append(prediction)
+        _recent[device].append(record["prediction"])
 
 
 class ServiceStats:
@@ -387,14 +403,14 @@ def offline_events(limit):
                       "features": {"orig_bytes": -5}}).encode("utf-8")
 
 
-def run_offline(limit, quiet, use_agent):
+def run_offline(limit, quiet, use_agent, db_path=None):
     load_model()            # load once before timing starts
     stats = ServiceStats()
 
     for message in offline_events(limit):
         record = process_message(message)
         if use_agent:
-            forward_to_agent(record, quiet)
+            forward_to_agent(record, quiet, db_path)
         write_log(record)
         stats.add(record)
         if not quiet or record["status"] == "rejected":
@@ -410,7 +426,7 @@ def run_offline(limit, quiet, use_agent):
 # STEP 3: MQTT SUBSCRIBER
 # ==========================================
 
-def run_mqtt(broker, port, topic, quiet, use_agent):
+def run_mqtt(broker, port, topic, quiet, use_agent, db_path=None):
     # Imported here so the offline mode and the tests do not need paho-mqtt
     import paho.mqtt.client as mqtt
 
@@ -425,6 +441,7 @@ def run_mqtt(broker, port, topic, quiet, use_agent):
         client.subscribe(topic, qos=1)
         print(f"Connected to {broker}:{port}, listening on '{topic}'")
         print(_agent_status(use_agent))
+        print(_database_status(use_agent, db_path))
         print("Waiting for events... (Ctrl + C to stop)\n")
 
     def on_message(client, userdata, message):
@@ -433,7 +450,7 @@ def run_mqtt(broker, port, topic, quiet, use_agent):
             record = process_message(message.payload)
             record["topic"] = message.topic
             if use_agent:
-                forward_to_agent(record, quiet)
+                forward_to_agent(record, quiet, db_path)
         except Exception as error:
             record = {
                 "event_id": None, "device_id": None, "scenario_id": None,
@@ -482,6 +499,23 @@ def _agent_status(use_agent):
     return "Security agent: on (decide_action)"
 
 
+def _database_status(use_agent, db_path):
+    if not use_agent or decide_action is None:
+        return "Database: not used"
+    if db_path is None:
+        return "Database: off (decisions kept in memory only)"
+    return f"Database: {db_path} (open the dashboard to see decisions)"
+
+
+def _prepare_database(use_agent, no_db, db_option):
+    """Return the SQLite path to use, creating the tables if needed."""
+    if not use_agent or no_db or agent_database is None or decide_action is None:
+        return None
+    db_path = db_option or agent_database.DEFAULT_DB_PATH
+    agent_database.initialize_database(db_path)
+    return db_path
+
+
 def main():
     parser = argparse.ArgumentParser(description="IoT Sentinel inference service")
     parser.add_argument("--offline", type=int, metavar="N",
@@ -498,6 +532,7 @@ def main():
 
     if args.offline:
         print(_agent_status(use_agent))
+        print(_database_status(use_agent, db_path))
         run_offline(args.offline, args.quiet, use_agent)
     else:
         run_mqtt(args.broker, args.port, args.topic, args.quiet, use_agent)

@@ -144,10 +144,12 @@ class TestAgentForwarding(unittest.TestCase):
     def setUp(self):
         service._recent.clear()
         self.calls = []
+        self.databases = []
 
         def fake_decide_action(prediction, recent_events=None,
-                               open_incident=None, valid_event=True):
+                               open_incident=None, valid_event=True, database=None):
             self.calls.append((prediction, list(recent_events), valid_event))
+            self.databases.append(database)
             return {"decision": "monitor", "risk_level": "low"}
 
         patcher = mock.patch.object(service, "decide_action", fake_decide_action)
@@ -179,6 +181,18 @@ class TestAgentForwarding(unittest.TestCase):
             record = process_message(GOOD_EVENT)
             service.forward_to_agent(record, quiet=True)
         self.assertEqual(record["agent"]["decision"], "agent_error")
+
+    def test_database_path_is_passed_to_agent(self):
+        service.forward_to_agent(process_message(GOOD_EVENT), quiet=True, db_path="test.db")
+        self.assertEqual(self.databases, ["test.db"])
+
+    def test_no_database_means_memory_only(self):
+        service.forward_to_agent(process_message(GOOD_EVENT), quiet=True)
+        self.assertEqual(self.databases, [None])
+
+    def test_event_timestamp_reaches_agent(self):
+        service.forward_to_agent(process_message(GOOD_EVENT), quiet=True)
+        self.assertEqual(self.calls[0][0]["timestamp"], GOOD_EVENT["timestamp"])
 
     def test_no_agent_module_means_no_forwarding(self):
         with mock.patch.object(service, "decide_action", None):
