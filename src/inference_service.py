@@ -527,15 +527,20 @@ def main():
     parser.add_argument("--topic", default=TOPIC)
     parser.add_argument("--no-agent", action="store_true",
                         help="only predict; do not forward to the security agent")
+    parser.add_argument("--db", default=None,
+                        help="SQLite file for agent decisions (default: data/netshieldx.db)")
+    parser.add_argument("--no-db", action="store_true",
+                        help="do not save agent decisions to SQLite")
     args = parser.parse_args()
     use_agent = not args.no_agent
+    db_path = _prepare_database(use_agent, args.no_db, args.db)
 
     if args.offline:
         print(_agent_status(use_agent))
         print(_database_status(use_agent, db_path))
-        run_offline(args.offline, args.quiet, use_agent)
+        run_offline(args.offline, args.quiet, use_agent, db_path)
     else:
-        run_mqtt(args.broker, args.port, args.topic, args.quiet, use_agent)
+        run_mqtt(args.broker, args.port, args.topic, args.quiet, use_agent, db_path)
 
 
 if __name__ == "__main__":
