@@ -90,7 +90,7 @@ class TestChannels(unittest.TestCase):
             def __enter__(self): return self
             def __exit__(self, *a): return False
 
-        def fake_urlopen(request, timeout):
+        def fake_urlopen(request, timeout, **kwargs):
             sent.update(url=request.full_url, title=request.get_header("Title"),
                         priority=request.get_header("Priority"), body=request.data.decode())
             return Response()
@@ -102,6 +102,11 @@ class TestChannels(unittest.TestCase):
         self.assertEqual(sent["priority"], "urgent")
         self.assertIn("Kitchen smart plug", sent["title"])
         self.assertIn("Power off or isolate", sent["body"])
+
+    def test_certificate_checking_stays_on(self):
+        context = notifier._ssl_context()
+        self.assertEqual(context.verify_mode, notifier.ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
 
 
 class TestAlertsWithDatabase(unittest.TestCase):
