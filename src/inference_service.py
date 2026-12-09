@@ -21,6 +21,13 @@ Step 6: simulated device control. When an operator isolates or switches
         off a device on the dashboard, its new events are BLOCKED here:
         they are still predicted and logged, but not passed to the agent,
         so no new incidents are opened for a contained device.
+Step 7: urgent admin alerts (src/notifier.py). A critical score (>= 0.95)
+        or a burst of high-risk flows from one device raises ONE urgent
+        alert per device: dashboard banner, Windows notification, MQTT
+        message on netshieldx/alerts/<device>, and a phone push
+        notification with --phone-topic <ntfy topic>.
+        Turn off with --no-alerts, or only the desktop pop-up with
+        --no-desktop-alert.
 
 A message is REJECTED (logged, never crashes the service) when:
 - it is not valid JSON, or not a JSON object
@@ -58,6 +65,11 @@ try:
     from src.security_agent import decide_action
 except ImportError:
     decide_action = None
+
+from src import notifier
+
+# Set by main(); publish is filled in by MQTT mode
+ALERT_SETTINGS = {"enabled": True, "desktop": True, "publish": None, "phone_topic": None}
 
 # SQLite storage is Tanim's module (Week 3).
 try:
@@ -357,11 +369,21 @@ def enforce_device_state(record, db_path=None):
 
 
 def handle_record(record, use_agent, quiet, db_path):
-    """Device check, then agent. Used by both offline and MQTT mode."""
+    """Device check, then agent, then urgent-alert check.
+    Used by both offline and MQTT mode."""
     if not use_agent:
         return
     if enforce_device_state(record, db_path):
         forward_to_agent(record, quiet, db_path)
+        if ALERT_SETTINGS["enabled"]:
+            try:
+                notifier.handle(record, db_path=db_path,
+                                publish=ALERT_SETTINGS["publish"],
+                                desktop=ALERT_SETTINGS["desktop"],
+                                database=agent_database,
+                                phone_topic=ALERT_SETTINGS["phone_topic"])
+            except Exception as error:      # alerts must never stop predictions
+                print(f"[ALERT ERROR] {error}")
 
 
 class ServiceStats:
@@ -372,6 +394,7 @@ class ServiceStats:
         self.predicted = 0
         self.rejected = 0
         self.blocked = 0
+        self.urgent_alerts = 0
         self.with_warnings = 0
         self.latencies = []
 
@@ -385,6 +408,8 @@ class ServiceStats:
             self.rejected += 1
         if record["warnings"]:
             self.with_warnings += 1
+        if (record.get("urgent_alert") or {}).get("new"):
+            self.urgent_alerts += 1
 
     def summary(self):
         seconds = time.perf_counter() - self.started
@@ -395,6 +420,7 @@ class ServiceStats:
             "predicted": self.predicted,
             "rejected": self.rejected,
             "blocked": self.blocked,
+            "urgent_alerts": self.urgent_alerts,
             "with_warnings": self.with_warnings,
             "seconds": round(seconds, 2),
             "events_per_second": round(total / seconds, 1) if seconds else None,
@@ -424,6 +450,9 @@ def print_record(record):
             line += f"  -> agent: {a.get('decision')} ({a.get('risk_level')})"
             if a.get("incident_id"):
                 line += f" {a['incident_id']}"
+        if record.get("urgent_alert"):
+            u = record["urgent_alert"]
+            line += f"  🚨 URGENT {u['alert_id']}" + ("" if u["new"] else " (repeat)")
     elif record["status"] == "blocked":
         p = record["prediction"]
         line = (f"[BLOCKED]   {record['event_id']} {record['device_id']} "
@@ -506,6 +535,7 @@ def run_mqtt(broker, port, topic, quiet, use_agent, db_path=None):
         print(f"Connected to {broker}:{port}, listening on '{topic}'")
         print(_agent_status(use_agent))
         print(_database_status(use_agent, db_path))
+        print(_alert_status(use_agent))
         print("Waiting for events... (Ctrl + C to stop)\n")
 
     def on_message(client, userdata, message):
@@ -534,6 +564,8 @@ def run_mqtt(broker, port, topic, quiet, use_agent, db_path=None):
     )
     client.on_connect = on_connect
     client.on_message = on_message
+    ALERT_SETTINGS["publish"] = lambda alert_topic, payload: client.publish(
+        alert_topic, payload, qos=1)
 
     try:
         client.connect(broker, port, 60)
@@ -552,6 +584,17 @@ def run_mqtt(broker, port, topic, quiet, use_agent, db_path=None):
         for key, value in stats.summary().items():
             print(f"{key:<18} {value}")
         print("Log file:", LOG_FILE)
+
+
+def _alert_status(use_agent):
+    if not use_agent or decide_action is None or not ALERT_SETTINGS["enabled"]:
+        return "Urgent alerts: off"
+    channels = ["dashboard", "MQTT netshieldx/alerts/<device>"]
+    if ALERT_SETTINGS["desktop"]:
+        channels.append("desktop pop-up")
+    if ALERT_SETTINGS["phone_topic"] or os.environ.get(notifier.PHONE_TOPIC_ENV):
+        channels.append("phone (ntfy)")
+    return "Urgent alerts: on (" + ", ".join(channels) + ")"
 
 
 def _agent_status(use_agent):
@@ -594,13 +637,23 @@ def main():
                         help="SQLite file for agent decisions (default: data/netshieldx.db)")
     parser.add_argument("--no-db", action="store_true",
                         help="do not save agent decisions to SQLite")
+    parser.add_argument("--no-alerts", action="store_true",
+                        help="do not raise urgent admin alerts")
+    parser.add_argument("--no-desktop-alert", action="store_true",
+                        help="raise urgent alerts, but without the Windows pop-up")
+    parser.add_argument("--phone-topic", default=None,
+                        help="ntfy topic for phone push notifications")
     args = parser.parse_args()
+    ALERT_SETTINGS["enabled"] = not args.no_alerts
+    ALERT_SETTINGS["desktop"] = not args.no_desktop_alert
+    ALERT_SETTINGS["phone_topic"] = args.phone_topic
     use_agent = not args.no_agent
     db_path = _prepare_database(use_agent, args.no_db, args.db)
 
     if args.offline:
         print(_agent_status(use_agent))
         print(_database_status(use_agent, db_path))
+        print(_alert_status(use_agent))
         run_offline(args.offline, args.quiet, use_agent, db_path)
     else:
         run_mqtt(args.broker, args.port, args.topic, args.quiet, use_agent, db_path)
