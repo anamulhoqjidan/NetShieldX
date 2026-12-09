@@ -34,6 +34,7 @@ import argparse
 import json
 import os
 import platform
+import ssl
 import subprocess
 import threading
 import time
@@ -151,6 +152,20 @@ def desktop_notification(alert):
     return True
 
 
+def _ssl_context():
+    """
+    Certificate check for HTTPS. Uses the up-to-date 'certifi' certificate
+    list when installed, because the list built into some Windows Python
+    installations is outdated ("certificate has expired" errors).
+    Certificate checking is never switched off.
+    """
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        return ssl.create_default_context()
+
+
 def phone_notification(alert, topic=None, server=None, timeout=5):
     """
     Push notification to a phone through ntfy (https://ntfy.sh).
@@ -172,7 +187,7 @@ def phone_notification(alert, topic=None, server=None, timeout=5):
             "Priority": "urgent",
             "Tags": "rotating_light,warning",
         })
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with urllib.request.urlopen(request, timeout=timeout, context=_ssl_context()) as response:
         return 200 <= response.status < 300
 
 
