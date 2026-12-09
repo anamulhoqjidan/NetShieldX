@@ -17,6 +17,10 @@ Step 5: the agent saves every event, decision, incident and approval
         request to SQLite (src/database.py), which the Streamlit dashboard
         reads. Default file: data/netshieldx.db. Use --db PATH for another
         file, or --no-db to keep decisions in memory only.
+Step 6: simulated device control. When an operator isolates or switches
+        off a device on the dashboard, its new events are BLOCKED here:
+        they are still predicted and logged, but not passed to the agent,
+        so no new incidents are opened for a contained device.
 
 A message is REJECTED (logged, never crashes the service) when:
 - it is not valid JSON, or not a JSON object
@@ -308,6 +312,58 @@ def forward_to_agent(record, quiet=False, db_path=None):
         _recent[device].append(record["prediction"])
 
 
+# ==========================================
+# STEP 6: SIMULATED DEVICE CONTROL
+# ==========================================
+
+BLOCK_REASONS = {
+    "isolated": "Device is isolated: traffic blocked",
+    "offline": "Device is switched off: traffic dropped",
+}
+
+
+def enforce_device_state(record, db_path=None):
+    """
+    Check the device's control status (set on the dashboard).
+    Returns True if the event may go to the agent. For an isolated or
+    switched-off device the record is marked "blocked", stored in SQLite
+    as a 'blocked' decision, and False is returned.
+    """
+    if db_path is None or agent_database is None or record["status"] != "predicted":
+        return True
+
+    device_id = record["device_id"]
+    status = agent_database.get_device_control_status(device_id, db_path)
+    if status not in BLOCK_REASONS:
+        return True
+
+    prediction = dict(record["prediction"])
+    prediction["timestamp"] = record.get("timestamp")
+    reason = BLOCK_REASONS[status]
+
+    agent_database.save_event(prediction, db_path)
+    agent_database.save_decision(
+        prediction,
+        {"decision": "blocked", "risk_level": None, "response": {"reason": reason}},
+        db_path,
+    )
+    agent_database.record_device_activity(
+        device_id, prediction["malicious_probability"], prediction["predicted_label"],
+        record.get("timestamp"), blocked=True, db_path=db_path,
+    )
+    record["status"] = "blocked"
+    record["blocked_reason"] = reason
+    return False
+
+
+def handle_record(record, use_agent, quiet, db_path):
+    """Device check, then agent. Used by both offline and MQTT mode."""
+    if not use_agent:
+        return
+    if enforce_device_state(record, db_path):
+        forward_to_agent(record, quiet, db_path)
+
+
 class ServiceStats:
     """Counts events and measures throughput and latency."""
 
@@ -315,13 +371,16 @@ class ServiceStats:
         self.started = time.perf_counter()
         self.predicted = 0
         self.rejected = 0
+        self.blocked = 0
         self.with_warnings = 0
         self.latencies = []
 
     def add(self, record):
-        if record["status"] == "predicted":
+        if record["status"] in ("predicted", "blocked"):
             self.predicted += 1
             self.latencies.append(record["latency_ms"])
+            if record["status"] == "blocked":
+                self.blocked += 1
         else:
             self.rejected += 1
         if record["warnings"]:
@@ -335,6 +394,7 @@ class ServiceStats:
             "events": total,
             "predicted": self.predicted,
             "rejected": self.rejected,
+            "blocked": self.blocked,
             "with_warnings": self.with_warnings,
             "seconds": round(seconds, 2),
             "events_per_second": round(total / seconds, 1) if seconds else None,
@@ -364,6 +424,11 @@ def print_record(record):
             line += f"  -> agent: {a.get('decision')} ({a.get('risk_level')})"
             if a.get("incident_id"):
                 line += f" {a['incident_id']}"
+    elif record["status"] == "blocked":
+        p = record["prediction"]
+        line = (f"[BLOCKED]   {record['event_id']} {record['device_id']} "
+                f"{p['predicted_label']:<9} p={p['malicious_probability']:.2f}  "
+                f"-> {record['blocked_reason']}")
     else:
         line = f"[REJECTED]  {record['event_id']}  reasons: {record['errors']}"
     print(line)
@@ -409,11 +474,10 @@ def run_offline(limit, quiet, use_agent, db_path=None):
 
     for message in offline_events(limit):
         record = process_message(message)
-        if use_agent:
-            forward_to_agent(record, quiet, db_path)
+        handle_record(record, use_agent, quiet, db_path)
         write_log(record)
         stats.add(record)
-        if not quiet or record["status"] == "rejected":
+        if not quiet or record["status"] in ("rejected", "blocked"):
             print_record(record)
 
     print("\n========== SUMMARY ==========")
@@ -449,8 +513,7 @@ def run_mqtt(broker, port, topic, quiet, use_agent, db_path=None):
         try:
             record = process_message(message.payload)
             record["topic"] = message.topic
-            if use_agent:
-                forward_to_agent(record, quiet, db_path)
+            handle_record(record, use_agent, quiet, db_path)
         except Exception as error:
             record = {
                 "event_id": None, "device_id": None, "scenario_id": None,
@@ -460,7 +523,7 @@ def run_mqtt(broker, port, topic, quiet, use_agent, db_path=None):
             }
         write_log(record)
         stats.add(record)
-        if not quiet or record["status"] == "rejected":
+        if not quiet or record["status"] in ("rejected", "blocked"):
             print_record(record)
 
     client = mqtt.Client(
