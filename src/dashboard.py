@@ -91,6 +91,8 @@ def load_data():
         "incidents": database.get_incidents(),
         "approvals": database.get_approval_requests(),
         "actions": database.get_device_actions(200),
+        "urgent": database.get_admin_alerts("new"),
+        "alert_history": database.get_admin_alerts(limit=100),
     }
 
 
@@ -169,17 +171,61 @@ st.caption("ML botnet detection on replayed IoT-23 traffic, with agent decisions
            "simulated device control")
 show_flash()
 
+
+# ==========================================
+# URGENT ALERT BANNER
+# ==========================================
+
+seen = st.session_state.setdefault("seen_alerts", set())
+for alert in data["urgent"]:
+    if alert["alert_id"] not in seen:
+        st.toast(f"🚨 Urgent: {alert['reason']}", icon="🚨")
+        seen.add(alert["alert_id"])
+
+for alert in data["urgent"]:
+    device_status = next((d["control_status"] for d in devices
+                          if d["device_id"] == alert["device_id"]), "online")
+    with st.container(border=True):
+        st.error(
+            f"🚨 **URGENT — {device_names.get(alert['device_id'], alert['device_id'])}**: "
+            f"{alert['reason']}  \n"
+            f"Recommended: **{alert['recommended_action']}** · "
+            f"probability {alert['malicious_probability']:.2f} · "
+            f"seen {alert['occurrences']}x · since {short_time(alert['created_at'])} · "
+            f"{alert['alert_id']}")
+        off, isolate, ack = st.columns(3)
+        if off.button("⏻ Power off now", key=f"alert-off-{alert['alert_id']}", type="primary",
+                      disabled=device_status not in database.DEVICE_ACTIONS["switch_off"][0],
+                      use_container_width=True):
+            apply_device_action(alert["device_id"], "switch_off", operator,
+                                f"Urgent alert {alert['alert_id']}")
+            st.rerun()
+        if isolate.button("⛔ Isolate", key=f"alert-iso-{alert['alert_id']}",
+                          disabled=device_status not in database.DEVICE_ACTIONS["isolate"][0],
+                          use_container_width=True):
+            apply_device_action(alert["device_id"], "isolate", operator,
+                                f"Urgent alert {alert['alert_id']}")
+            st.rerun()
+        if ack.button("✔ Acknowledge only", key=f"alert-ack-{alert['alert_id']}",
+                      use_container_width=True):
+            database.acknowledge_admin_alert(alert["alert_id"], operator,
+                                             "Acknowledged without action")
+            flash("info", f"{alert['alert_id']} acknowledged. The device stays "
+                          f"{device_status}.")
+            st.rerun()
+
 at_risk = sum(1 for d in devices if d["condition"] in ("suspicious", "under_incident"))
 predicted = stats["benign_predictions"] + stats["malicious_predictions"]
 malicious_share = stats["malicious_predictions"] / predicted if predicted else 0
 
-metrics = st.columns(6)
+metrics = st.columns(7)
 metrics[0].metric("Events received", stats["total_events"])
 metrics[1].metric("Malicious share", f"{malicious_share:.0%}")
 metrics[2].metric("Devices at risk", f"{at_risk} / {len(devices)}")
 metrics[3].metric("Open incidents", stats["open_incidents"])
 metrics[4].metric("Pending approvals", stats["pending_approvals"])
 metrics[5].metric("Blocked events", stats["blocked_events"])
+metrics[6].metric("Urgent alerts", stats["urgent_alerts"])
 
 overview_tab, control_tab, incident_tab, approval_tab, audit_tab = st.tabs(
     ["📊 Overview", "🎛️ Device control", "🚨 Incidents", "✅ Approvals", "📜 Audit log"])
@@ -401,6 +447,17 @@ with approval_tab:
 # ==========================================
 
 with audit_tab:
+    history = data["alert_history"]
+    if history:
+        st.subheader("Urgent alerts")
+        st.dataframe(pd.DataFrame([{
+            "Alert": a["alert_id"], "Device": device_names.get(a["device_id"], a["device_id"]),
+            "Trigger": a["trigger"].replace("_", " "), "Reason": a["reason"],
+            "Seen": a["occurrences"], "Status": a["status"],
+            "Raised": short_time(a["created_at"]), "Handled": short_time(a["acknowledged_at"]),
+            "By": a["acknowledged_by"], "Note": a["acknowledge_note"]} for a in history]),
+            use_container_width=True, hide_index=True)
+        st.subheader("Operator actions")
     actions = data["actions"]
     if not actions:
         st.info("No operator actions yet.")

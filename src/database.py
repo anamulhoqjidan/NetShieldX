@@ -115,6 +115,26 @@ def initialize_database(db_path=DEFAULT_DB_PATH):
                 reason TEXT,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS admin_alerts (
+                id INTEGER PRIMARY KEY,
+                alert_id TEXT UNIQUE NOT NULL,
+                device_id TEXT,
+                level TEXT NOT NULL,
+                trigger TEXT NOT NULL,
+                reason TEXT,
+                recommended_action TEXT,
+                event_id TEXT,
+                incident_id TEXT,
+                malicious_probability REAL,
+                occurrences INTEGER NOT NULL DEFAULT 1,
+                status TEXT NOT NULL DEFAULT 'new' CHECK(status IN ('new', 'acknowledged')),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                acknowledged_at TEXT,
+                acknowledged_by TEXT,
+                acknowledge_note TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_admin_alerts_status ON admin_alerts(status);
             CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_device_actions_created ON device_actions(created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_decisions_created ON decisions(created_at DESC);
@@ -241,12 +261,14 @@ def get_dashboard_statistics(db_path=DEFAULT_DB_PATH):
         open_incidents = connection.execute("SELECT COUNT(*) FROM incidents WHERE status='open'").fetchone()[0]
         pending = connection.execute("SELECT COUNT(*) FROM approval_requests WHERE status='pending'").fetchone()[0]
         blocked = connection.execute("SELECT COUNT(*) FROM decisions WHERE action='blocked'").fetchone()[0]
+        urgent = connection.execute("SELECT COUNT(*) FROM admin_alerts WHERE status='new'").fetchone()[0]
         devices = dict(connection.execute(
             "SELECT control_status, COUNT(*) FROM devices GROUP BY control_status").fetchall())
     return {"total_events": events, "benign_predictions": categories.get("benign", 0),
             "malicious_predictions": categories.get("malicious", 0),
             "open_incidents": open_incidents, "pending_approvals": pending,
-            "blocked_events": blocked, "devices_total": sum(devices.values()),
+            "blocked_events": blocked, "urgent_alerts": urgent,
+            "devices_total": sum(devices.values()),
             "devices_isolated": devices.get("isolated", 0),
             "devices_offline": devices.get("offline", 0)}
 
@@ -275,6 +297,9 @@ DEVICE_ACTIONS = {
 }
 
 SUSPICIOUS_PROBABILITY = 0.25
+
+# Operator actions that handle an urgent alert for the device
+ALERT_RESOLVING_ACTIONS = ("isolate", "switch_off", "mark_false_alarm")
 
 
 def _ensure_device(connection, device_id):
@@ -355,6 +380,12 @@ def control_device(device_id, action, operator=None, reason=None, db_path=DEFAUL
             (device_id, action, previous_status, new_status, operator, reason, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?)""",
             (device_id, action, current, new_status, operator or "operator", reason, now))
+
+        if action in ALERT_RESOLVING_ACTIONS:
+            connection.execute("""UPDATE admin_alerts SET status='acknowledged', acknowledged_at=?,
+                acknowledged_by=?, acknowledge_note=?, updated_at=?
+                WHERE device_id=? AND status='new'""",
+                (now, operator or "operator", f"Resolved by action: {action}", now, device_id))
     return new_status
 
 
@@ -411,6 +442,60 @@ def get_devices(db_path=DEFAULT_DB_PATH):
 
 def get_device_actions(limit=100, db_path=DEFAULT_DB_PATH):
     return _rows("SELECT * FROM device_actions ORDER BY id DESC LIMIT ?", (limit,), db_path)
+
+
+# ==========================================
+# URGENT ADMIN ALERTS
+# ==========================================
+
+def save_admin_alert(alert, db_path=DEFAULT_DB_PATH):
+    """
+    Store an urgent alert. A device has at most one unacknowledged alert:
+    if one exists, its occurrence count is increased instead.
+    Returns (alert_id, created) where created is True for a new alert.
+    """
+    now = timestamp_now()
+    with connect(db_path) as connection:
+        existing = connection.execute("""SELECT alert_id FROM admin_alerts
+            WHERE device_id=? AND status='new'""", (alert.get("device_id"),)).fetchone()
+        if existing:
+            connection.execute("""UPDATE admin_alerts SET occurrences = occurrences + 1,
+                updated_at=?, reason=?, event_id=?, malicious_probability=?,
+                level=CASE WHEN ?='critical' THEN 'critical' ELSE level END
+                WHERE alert_id=?""",
+                (now, alert.get("reason"), alert.get("event_id"),
+                 _number_or_none(alert.get("malicious_probability")), alert.get("level"),
+                 existing["alert_id"]))
+            return existing["alert_id"], False
+
+        from uuid import uuid4
+        alert_id = alert.get("alert_id") or f"ALR-{uuid4().hex[:8].upper()}"
+        connection.execute("""INSERT INTO admin_alerts
+            (alert_id, device_id, level, trigger, reason, recommended_action, event_id,
+             incident_id, malicious_probability, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)""",
+            (alert_id, alert.get("device_id"), alert.get("level", "critical"),
+             alert.get("trigger", "unknown"), alert.get("reason"),
+             alert.get("recommended_action"), alert.get("event_id"), alert.get("incident_id"),
+             _number_or_none(alert.get("malicious_probability")), now, now))
+        return alert_id, True
+
+
+def acknowledge_admin_alert(alert_id, operator=None, note=None, db_path=DEFAULT_DB_PATH):
+    now = timestamp_now()
+    with connect(db_path) as connection:
+        cursor = connection.execute("""UPDATE admin_alerts SET status='acknowledged',
+            acknowledged_at=?, acknowledged_by=?, acknowledge_note=?, updated_at=?
+            WHERE alert_id=? AND status='new'""",
+            (now, operator or "operator", note, now, alert_id))
+        return cursor.rowcount == 1
+
+
+def get_admin_alerts(status=None, limit=100, db_path=DEFAULT_DB_PATH):
+    if status:
+        return _rows("SELECT * FROM admin_alerts WHERE status=? ORDER BY id DESC LIMIT ?",
+                     (status, limit), db_path)
+    return _rows("SELECT * FROM admin_alerts ORDER BY id DESC LIMIT ?", (limit,), db_path)
 
 
 def main():
