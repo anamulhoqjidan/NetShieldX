@@ -90,7 +90,33 @@ def initialize_database(db_path=DEFAULT_DB_PATH):
                 reviewed_at TEXT,
                 review_note TEXT
             );
+            CREATE TABLE IF NOT EXISTS devices (
+                device_id TEXT PRIMARY KEY,
+                name TEXT,
+                device_type TEXT,
+                control_status TEXT NOT NULL DEFAULT 'online'
+                    CHECK(control_status IN ('online', 'isolated', 'offline')),
+                last_seen TEXT,
+                last_probability REAL,
+                last_label TEXT,
+                event_count INTEGER NOT NULL DEFAULT 0,
+                malicious_count INTEGER NOT NULL DEFAULT 0,
+                blocked_count INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS device_actions (
+                id INTEGER PRIMARY KEY,
+                device_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                previous_status TEXT,
+                new_status TEXT,
+                operator TEXT,
+                reason TEXT,
+                created_at TEXT NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_device_actions_created ON device_actions(created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_decisions_created ON decisions(created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_incidents_status ON incidents(status);
             CREATE INDEX IF NOT EXISTS idx_approvals_status ON approval_requests(status);
@@ -214,9 +240,177 @@ def get_dashboard_statistics(db_path=DEFAULT_DB_PATH):
             "SELECT predicted_label, COUNT(*) FROM decisions GROUP BY predicted_label").fetchall())
         open_incidents = connection.execute("SELECT COUNT(*) FROM incidents WHERE status='open'").fetchone()[0]
         pending = connection.execute("SELECT COUNT(*) FROM approval_requests WHERE status='pending'").fetchone()[0]
+        blocked = connection.execute("SELECT COUNT(*) FROM decisions WHERE action='blocked'").fetchone()[0]
+        devices = dict(connection.execute(
+            "SELECT control_status, COUNT(*) FROM devices GROUP BY control_status").fetchall())
     return {"total_events": events, "benign_predictions": categories.get("benign", 0),
             "malicious_predictions": categories.get("malicious", 0),
-            "open_incidents": open_incidents, "pending_approvals": pending}
+            "open_incidents": open_incidents, "pending_approvals": pending,
+            "blocked_events": blocked, "devices_total": sum(devices.values()),
+            "devices_isolated": devices.get("isolated", 0),
+            "devices_offline": devices.get("offline", 0)}
+
+
+# ==========================================
+# SIMULATED DEVICE INVENTORY AND CONTROL
+# ==========================================
+# Every control below only changes rows in this database. Nothing here
+# touches a real network, firewall or physical device.
+
+DEVICE_PROFILES = {
+    "device01": ("Living room camera", "IP camera"),
+    "device02": ("Smart thermostat", "Thermostat"),
+    "device03": ("Kitchen smart plug", "Smart plug"),
+    "device04": ("Front door bell", "Video doorbell"),
+    "device05": ("Home hub", "Smart hub"),
+}
+
+# action: (allowed current statuses, new status)
+DEVICE_ACTIONS = {
+    "isolate": (("online",), "isolated"),
+    "release": (("isolated",), "online"),
+    "switch_off": (("online", "isolated"), "offline"),
+    "power_on": (("offline",), "online"),
+    "mark_false_alarm": (("online", "isolated", "offline"), None),   # status unchanged
+}
+
+SUSPICIOUS_PROBABILITY = 0.25
+
+
+def _ensure_device(connection, device_id):
+    name, device_type = DEVICE_PROFILES.get(device_id, (device_id, "IoT device"))
+    now = timestamp_now()
+    connection.execute("""INSERT INTO devices (device_id, name, device_type, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?) ON CONFLICT(device_id) DO NOTHING""",
+        (device_id, name, device_type, now, now))
+
+
+def record_device_activity(device_id, probability=None, label=None, timestamp=None,
+                           blocked=False, db_path=DEFAULT_DB_PATH):
+    """Update a device's live condition after one of its flows was processed."""
+    if not isinstance(device_id, str) or not device_id.strip():
+        return
+    probability = _number_or_none(probability)
+    with connect(db_path) as connection:
+        _ensure_device(connection, device_id)
+        connection.execute("""UPDATE devices SET
+                last_seen = ?,
+                last_probability = COALESCE(?, last_probability),
+                last_label = COALESCE(?, last_label),
+                event_count = event_count + 1,
+                malicious_count = malicious_count + ?,
+                blocked_count = blocked_count + ?,
+                updated_at = ?
+            WHERE device_id = ?""",
+            (_iso_timestamp(timestamp) or timestamp_now(), probability, label,
+             1 if label == "malicious" else 0, 1 if blocked else 0, timestamp_now(), device_id))
+
+
+def get_device_control_status(device_id, db_path=DEFAULT_DB_PATH):
+    """'online', 'isolated' or 'offline'. Unknown devices are online."""
+    with connect(db_path) as connection:
+        row = connection.execute("SELECT control_status FROM devices WHERE device_id=?",
+                                 (device_id,)).fetchone()
+    return row["control_status"] if row else "online"
+
+
+def control_device(device_id, action, operator=None, reason=None, db_path=DEFAULT_DB_PATH):
+    """
+    Apply a simulated operator action and write it to the audit log.
+    Returns the new control status. Raises ValueError for an unknown action
+    or an action that is not allowed in the device's current status.
+    """
+    if action not in DEVICE_ACTIONS:
+        raise ValueError(f"unknown device action: {action}")
+    allowed, new_status = DEVICE_ACTIONS[action]
+    now = timestamp_now()
+
+    with connect(db_path) as connection:
+        _ensure_device(connection, device_id)
+        current = connection.execute("SELECT control_status FROM devices WHERE device_id=?",
+                                     (device_id,)).fetchone()["control_status"]
+        if current not in allowed:
+            raise ValueError(f"cannot {action.replace('_', ' ')} a device that is {current}")
+        new_status = new_status or current
+
+        connection.execute("UPDATE devices SET control_status=?, updated_at=? WHERE device_id=?",
+                           (new_status, now, device_id))
+
+        if action in ("power_on", "mark_false_alarm"):
+            # Fresh start: forget the last risk score
+            connection.execute("""UPDATE devices SET last_probability=NULL, last_label=NULL
+                WHERE device_id=?""", (device_id,))
+
+        if action == "mark_false_alarm":
+            open_ids = [row["incident_id"] for row in connection.execute(
+                "SELECT incident_id FROM incidents WHERE device_id=? AND status='open'", (device_id,))]
+            for incident_id in open_ids:
+                connection.execute("UPDATE incidents SET status='closed', updated_at=? WHERE incident_id=?",
+                                   (now, incident_id))
+                connection.execute("""UPDATE approval_requests SET status='rejected', reviewed_at=?,
+                    review_note=? WHERE incident_id=? AND status='pending'""",
+                    (now, "Closed as false alarm", incident_id))
+
+        connection.execute("""INSERT INTO device_actions
+            (device_id, action, previous_status, new_status, operator, reason, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (device_id, action, current, new_status, operator or "operator", reason, now))
+    return new_status
+
+
+def review_approval_request(request_id, status, operator=None, review_note=None,
+                            db_path=DEFAULT_DB_PATH):
+    """
+    Approve or reject an isolation request. Approving also isolates the
+    device (simulated). Returns True if the request was still pending.
+    """
+    if not update_approval_status(request_id, status, review_note, db_path):
+        return False
+    if status == "approved":
+        rows = _rows("SELECT device_id FROM approval_requests WHERE request_id=?", (request_id,), db_path)
+        device_id = rows[0]["device_id"] if rows else None
+        if device_id and get_device_control_status(device_id, db_path) == "online":
+            control_device(device_id, "isolate", operator,
+                           f"Approved isolation request {request_id}", db_path)
+    return True
+
+
+def get_incident_status(incident_id, db_path=DEFAULT_DB_PATH):
+    rows = _rows("SELECT status FROM incidents WHERE incident_id=?", (incident_id,), db_path)
+    return rows[0]["status"] if rows else None
+
+
+def device_condition(device, open_incidents=0):
+    """Human-readable condition shown on the dashboard."""
+    if device["control_status"] == "offline":
+        return "offline"
+    if device["control_status"] == "isolated":
+        return "isolated"
+    if open_incidents:
+        return "under_incident"
+    probability = device.get("last_probability")
+    if probability is not None and probability >= SUSPICIOUS_PROBABILITY:
+        return "suspicious"
+    return "healthy"
+
+
+def get_devices(db_path=DEFAULT_DB_PATH):
+    devices = _rows("SELECT * FROM devices ORDER BY device_id", db_path=db_path)
+    incident_counts = dict((row["device_id"], row["n"]) for row in _rows(
+        "SELECT device_id, COUNT(*) AS n FROM incidents WHERE status='open' GROUP BY device_id",
+        db_path=db_path))
+    pending_counts = dict((row["device_id"], row["n"]) for row in _rows(
+        "SELECT device_id, COUNT(*) AS n FROM approval_requests WHERE status='pending' GROUP BY device_id",
+        db_path=db_path))
+    for device in devices:
+        device["open_incidents"] = incident_counts.get(device["device_id"], 0)
+        device["pending_approvals"] = pending_counts.get(device["device_id"], 0)
+        device["condition"] = device_condition(device, device["open_incidents"])
+    return devices
+
+
+def get_device_actions(limit=100, db_path=DEFAULT_DB_PATH):
+    return _rows("SELECT * FROM device_actions ORDER BY id DESC LIMIT ?", (limit,), db_path)
 
 
 def main():

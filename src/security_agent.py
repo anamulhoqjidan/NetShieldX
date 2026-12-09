@@ -55,6 +55,7 @@ def decide_action(prediction, recent_events=None, open_incident=None, valid_even
         # remain independent of the project's default database.
         from src import database as db
         db_path = getattr(database, "db_path", database)
+        _forget_closed_incidents(db, db_path)
         db.save_event(prediction, db_path)
         if open_incident is None:
             for stored in db.get_incidents(db_path):
@@ -149,11 +150,24 @@ def decide_action(prediction, recent_events=None, open_incident=None, valid_even
     return _persist_result(prediction, result, database)
 
 
+def _forget_closed_incidents(db, db_path):
+    """Drop in-memory incidents that an operator closed on the dashboard,
+    so the agent opens a new incident instead of re-opening a closed one."""
+    for key, incident in list(OPEN_INCIDENTS.items()):
+        status = db.get_incident_status(incident.get("incident_id"), db_path)
+        if status is not None and status != "open":
+            OPEN_INCIDENTS.pop(key, None)
+
+
 def _persist_result(prediction, result, database):
     if database is not None:
         from src import database as db
         db_path = getattr(database, "db_path", database)
         db.save_decision(prediction, result, db_path)
+        if result.get("decision") != "reject":
+            db.record_device_activity(
+                prediction.get("device_id"), prediction.get("malicious_probability"),
+                prediction.get("predicted_label"), prediction.get("timestamp"), db_path=db_path)
         incident = result.get("incident")
         if incident is not None:
             db.save_incident(incident, db_path)

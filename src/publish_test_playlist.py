@@ -13,6 +13,11 @@ predictions with the true labels.
 
 The true labels are NOT sent over MQTT. They are saved separately in
 results/test_playlist_truth.csv and only used by --compare.
+
+By default the flows are spread over five simulated devices: two infected
+devices receive the malicious flows (and some benign ones), three clean
+devices receive only benign flows. Use --device NAME to send everything
+as one device.
 """
 
 import argparse
@@ -27,6 +32,10 @@ TEST_FILE = Path("data/splits/test.csv")
 TRUTH_FILE = Path("results/test_playlist_truth.csv")
 LOG_FILE = Path("results/inference_log.jsonl")
 REPORT_FILE = Path("results/test_playlist_report.json")
+
+# Simulated home network (names are shown on the dashboard)
+INFECTED_DEVICES = ["device01", "device03"]
+CLEAN_DEVICES = ["device02", "device04", "device05"]
 
 BROKER = "localhost"
 PORT = 1883
@@ -45,7 +54,17 @@ def clean(value):
     return value
 
 
-def build_playlist(n_benign, n_malicious, device_id, seed):
+def assign_device(true_label, number, single_device=None):
+    """Malicious flows go to infected devices, benign flows to all devices."""
+    if single_device:
+        return single_device
+    if true_label == "malicious":
+        return INFECTED_DEVICES[number % len(INFECTED_DEVICES)]
+    devices = CLEAN_DEVICES + INFECTED_DEVICES
+    return devices[number % len(devices)]
+
+
+def build_playlist(n_benign, n_malicious, single_device, seed):
     """Pick flows from the test captures, mixed in random order."""
     df = pd.read_csv(TEST_FILE)
     benign = df[df["target"] == 0].sample(n_benign, random_state=seed)
@@ -55,8 +74,12 @@ def build_playlist(n_benign, n_malicious, device_id, seed):
     run = time.strftime("%H%M%S")      # makes event IDs unique per run
     events, truth = [], []
 
+    counters = {"benign": 0, "malicious": 0}
     for number, (_, row) in enumerate(rows.iterrows(), start=1):
         event_id = f"test-{run}-{number:04d}"
+        true_label = "malicious" if row["target"] == 1 else "benign"
+        device_id = assign_device(true_label, counters[true_label], single_device)
+        counters[true_label] += 1
         events.append({
             "event_id": event_id,
             "device_id": device_id,
@@ -66,8 +89,9 @@ def build_playlist(n_benign, n_malicious, device_id, seed):
         })
         truth.append({
             "event_id": event_id,
+            "device_id": device_id,
             "scenario_id": row["scenario_id"],
-            "true_label": "malicious" if row["target"] == 1 else "benign",
+            "true_label": true_label,
         })
 
     return events, truth
@@ -92,15 +116,18 @@ def publish(args):
         return
     client.loop_start()
 
-    topic = f"iot/{args.device}/traffic"
-    print(f"Publishing {len(events)} test events to '{topic}' "
-          f"({args.benign} benign, {args.malicious} malicious)\n")
+    devices = sorted({event["device_id"] for event in events})
+    print(f"Publishing {len(events)} test events "
+          f"({args.benign} benign, {args.malicious} malicious) "
+          f"from {len(devices)} device(s): {', '.join(devices)}\n")
 
     try:
         for event, label in zip(events, truth):
+            topic = f"iot/{event['device_id']}/traffic"
             info = client.publish(topic, json.dumps(event), qos=1)
             info.wait_for_publish(timeout=10)
-            print(f"Published {event['event_id']}  (true: {label['true_label']})")
+            print(f"Published {event['event_id']}  {event['device_id']}  "
+                  f"(true: {label['true_label']})")
             time.sleep(args.interval)
     finally:
         client.loop_stop()
@@ -131,7 +158,7 @@ def compare():
         record = predictions.get(t["event_id"])
         if record is None:
             status, predicted = "missing", None
-        elif record["status"] != "predicted":
+        elif record["status"] not in ("predicted", "blocked") or not record.get("prediction"):
             status, predicted = "rejected", None
         else:
             status, predicted = "predicted", record["prediction"]["predicted_label"]
@@ -186,7 +213,8 @@ def main():
     parser.add_argument("--malicious", type=int, default=20)
     parser.add_argument("--interval", type=float, default=0.5,
                         help="seconds between events")
-    parser.add_argument("--device", default="device02")
+    parser.add_argument("--device", default=None,
+                        help="send all events as this one device (default: 5 devices)")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--broker", default=BROKER)
     parser.add_argument("--port", type=int, default=PORT)
